@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -155,13 +156,14 @@ func loadTranscript(dir string) []TranscriptCommand {
 
 // parseSession splits a recording into commands; none if it doesn't exist.
 func parseSession(path string) []TranscriptCommand {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
+	defer f.Close()
 	log := newTranscriptLog()
 	rec := newTranscriptRecorder(log)
-	_, _ = rec.Write(data)
+	_, _ = io.Copy(rec, f)
 	rec.Close()
 	return log.Commands()
 }

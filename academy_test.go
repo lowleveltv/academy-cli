@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,6 +26,202 @@ func TestTailBufferKeepsLastBytes(t *testing.T) {
 	b.Write([]byte("0123456789"))
 	if got := b.String(); got != "56789" {
 		t.Fatalf("got %q, want %q", got, "56789")
+	}
+}
+
+func TestTailRingEdgeCases(t *testing.T) {
+	// Zero and negative limits never panic, retain nothing, and only report
+	// eviction when non-empty data is written.
+	for _, lim := range []int{0, -1, -64} {
+		r := tailRing{limit: lim}
+		if r.write(nil) {
+			t.Fatalf("limit %d: empty write reported eviction", lim)
+		}
+		if !r.write([]byte("abc")) {
+			t.Fatalf("limit %d: non-empty write did not report eviction", lim)
+		}
+		if r.len() != 0 || r.string() != "" {
+			t.Fatalf("limit %d: got len=%d string=%q", lim, r.len(), r.string())
+		}
+		if got := string(r.appendTo([]byte("p:"))); got != "p:" {
+			t.Fatalf("limit %d: appendTo got %q", lim, got)
+		}
+	}
+
+	// Exact limit in one write must not report eviction; +1 byte must.
+	r := tailRing{limit: 5}
+	if r.write([]byte("abcde")) {
+		t.Fatal("exact-limit single write reported eviction")
+	}
+	if got := r.string(); got != "abcde" {
+		t.Fatalf("got %q, want %q", got, "abcde")
+	}
+	if r.write(nil) {
+		t.Fatal("empty write at exact limit reported eviction")
+	}
+	if !r.write([]byte("f")) {
+		t.Fatal("limit+1 write did not report eviction")
+	}
+	if got := r.string(); got != "bcdef" {
+		t.Fatalf("got %q, want %q", got, "bcdef")
+	}
+
+	// Partial -> wrapped full -> exact wrap to pos == 0 -> wrap again -> oversized.
+	r = tailRing{limit: 5}
+	if r.write([]byte("abc")) {
+		t.Fatal("under-limit write reported eviction")
+	}
+	if !r.write([]byte("defg")) {
+		t.Fatal("overflowing write did not report eviction")
+	}
+	if got := r.string(); got != "cdefg" {
+		t.Fatalf("got %q, want %q", got, "cdefg")
+	}
+	// Repeated string() and appendTo() must be idempotent and immutable.
+	snap := r.string()
+	if got := r.string(); got != "cdefg" {
+		t.Fatalf("second string() got %q", got)
+	}
+	if got := string(r.appendTo([]byte("pre:"))); got != "pre:cdefg" {
+		t.Fatalf("appendTo got %q", got)
+	}
+	// Advance pos (2) by 3 to hit exact boundary pos == limit -> 0.
+	if !r.write([]byte("hij")) {
+		t.Fatal("full write did not report eviction")
+	}
+	if r.pos != 0 || r.string() != "fghij" {
+		t.Fatalf("exact wrap: pos=%d string=%q, want pos=0 string=%q", r.pos, r.string(), "fghij")
+	}
+	if snap != "cdefg" {
+		t.Fatalf("previous string() mutated to %q", snap)
+	}
+	// Oversized writes equal to and larger than limit.
+	if !r.write([]byte("12345")) {
+		t.Fatal("len==limit write on full ring did not report eviction")
+	}
+	if got := r.string(); got != "12345" {
+		t.Fatalf("got %q, want %q", got, "12345")
+	}
+	if !r.write([]byte("uvwxyz0123")) {
+		t.Fatal("len>limit write did not report eviction")
+	}
+	if got := r.string(); got != "z0123" {
+		t.Fatalf("got %q, want %q", got, "z0123")
+	}
+	if !r.write([]byte("AB")) {
+		t.Fatal("post-oversized write did not report eviction")
+	}
+	if got := r.string(); got != "123AB" {
+		t.Fatalf("got %q, want %q", got, "123AB")
+	}
+
+	// Reset clears state and restores non-evicting exact-limit semantics.
+	r.reset()
+	if r.len() != 0 || r.string() != "" {
+		t.Fatalf("after reset: len=%d string=%q", r.len(), r.string())
+	}
+	if r.write([]byte("12345")) {
+		t.Fatal("exact-limit write after reset reported eviction")
+	}
+	if got := r.string(); got != "12345" {
+		t.Fatalf("after reset: got %q, want %q", got, "12345")
+	}
+
+	// Lazy allocation: short output must not allocate a full 64 KiB ring.
+	lazy := tailRing{limit: maxCapturedBytes}
+	if lazy.write([]byte("short command output")) {
+		t.Fatal("short write reported eviction")
+	}
+	if cap(lazy.buf) >= maxCapturedBytes/2 {
+		t.Fatalf("short write over-allocated cap=%d for limit=%d", cap(lazy.buf), maxCapturedBytes)
+	}
+}
+
+func TestTailRingDifferential(t *testing.T) {
+	rng := rand.New(rand.NewPCG(42, 99))
+	limits := []int{1, 2, 3, 5, 7, 16, 64, 257}
+
+	for seq := 0; seq < 1000; seq++ {
+		limit := limits[seq%len(limits)]
+		ring := tailRing{limit: limit}
+		var ref []byte
+		refEvicted := false
+
+		steps := 1 + rng.IntN(40)
+		for step := 0; step < steps; step++ {
+			if step > 0 && rng.IntN(15) == 0 {
+				ring.reset()
+				ref = ref[:0]
+				refEvicted = false
+				continue
+			}
+
+			var size int
+			switch rng.IntN(6) {
+			case 0:
+				size = 0
+			case 1:
+				size = 1
+			case 2:
+				size = limit
+			case 3:
+				size = limit + 1 + rng.IntN(limit+3)
+			default:
+				size = rng.IntN(limit + 2)
+			}
+			chunk := make([]byte, size)
+			for i := range chunk {
+				chunk[i] = byte('!' + rng.IntN(90))
+			}
+
+			gotEvicted := ring.write(chunk)
+			ref = append(ref, chunk...)
+			wantEvicted := false
+			if len(ref) > limit {
+				ref = ref[len(ref)-limit:]
+				refEvicted = true
+				wantEvicted = true
+			} else if refEvicted && len(chunk) > 0 {
+				wantEvicted = true
+			}
+			if gotEvicted != wantEvicted {
+				t.Fatalf("seq=%d limit=%d step=%d size=%d: evicted=%v want %v", seq, limit, step, size, gotEvicted, wantEvicted)
+			}
+			if ring.len() != len(ref) {
+				t.Fatalf("seq=%d limit=%d step=%d: len=%d want %d", seq, limit, step, ring.len(), len(ref))
+			}
+			if got := ring.string(); got != string(ref) {
+				t.Fatalf("seq=%d limit=%d step=%d: string=%q want %q", seq, limit, step, got, string(ref))
+			}
+			if got := string(ring.appendTo([]byte("pfx:"))); got != "pfx:"+string(ref) {
+				t.Fatalf("seq=%d limit=%d step=%d: appendTo=%q want %q", seq, limit, step, got, "pfx:"+string(ref))
+			}
+		}
+	}
+}
+
+func TestTailBufferConcurrent(t *testing.T) {
+	tb := newTailBuffer(64)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id byte) {
+			defer wg.Done()
+			chunk := bytes.Repeat([]byte{'a' + id}, 19)
+			for i := 0; i < 200; i++ {
+				n, err := tb.Write(chunk)
+				if err != nil || n != len(chunk) {
+					t.Errorf("Write returned (%d, %v)", n, err)
+				}
+				if s := tb.String(); len(s) > 64 {
+					t.Errorf("String len %d > 64", len(s))
+				}
+			}
+		}(byte(g))
+	}
+	wg.Wait()
+	if got := len(tb.String()); got != 64 {
+		t.Fatalf("final len = %d, want 64", got)
 	}
 }
 
@@ -293,5 +490,55 @@ func TestRunInsideAcademyShellSendsTheOpenSession(t *testing.T) {
 	sent, _ := submitted["transcript"].([]any)
 	if len(sent) == 0 || sent[0].(map[string]any)["command"] != "./hello" {
 		t.Fatalf("transcript sent: %v", submitted["transcript"])
+	}
+}
+
+func TestRunFailingShellLabHint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/cli/modules/10/":
+			json.NewEncoder(w).Encode(map[string]any{
+				"module": map[string]any{"id": 10, "title": "Shell Lab", "section": 1, "number": 3}, "version": 1,
+				"uses_shell": true, "workspace": "shell-lab",
+				"files": []map[string]any{}, "steps": []map[string]any{{"name": "check", "run": "true", "timeout": 5}},
+			})
+		case r.URL.Path == "/api/cli/modules/10/runs/live/":
+			json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.URL.Path == "/api/cli/modules/10/runs/":
+			json.NewEncoder(w).Encode(map[string]any{"passed": false, "mode": "run", "steps": []map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+
+	home := t.TempDir()
+	t.Setenv("ACADEMY_CONFIG", filepath.Join(home, "config.json"))
+	t.Setenv("ACADEMY_API_URL", srv.URL)
+	cfg := &Config{Token: "lla_test", Approved: map[string]int{}}
+	cfg.save()
+
+	work := filepath.Join(home, "shell-lab")
+	os.MkdirAll(work, 0o755)
+
+	// Without any recorded shell commands, the hint should be printed.
+	var out bytes.Buffer
+	err := cmdRun(&ui{out: &out, err: io.Discard}, cfg, []string{"10", "-dir", work, "-y"}, "run")
+	if _, ok := err.(checksFailedError); !ok {
+		t.Fatalf("expected checksFailedError, got %v", err)
+	}
+	if !strings.Contains(out.String(), "academy shell") {
+		t.Fatalf("expected academy shell hint, got %q", out.String())
+	}
+
+	// With a recorded shell command, the hint should be suppressed.
+	os.MkdirAll(filepath.Join(work, shellDir), 0o755)
+	os.WriteFile(filepath.Join(work, shellDir, shellSessionFile), []byte(marker("ls")+"ok\r\n\x1b]6973;D;0\x07"), 0o644)
+	out.Reset()
+	err = cmdRun(&ui{out: &out, err: io.Discard}, cfg, []string{"10", "-dir", work, "-y"}, "run")
+	if _, ok := err.(checksFailedError); !ok {
+		t.Fatalf("expected checksFailedError, got %v", err)
+	}
+	if strings.Contains(out.String(), "academy shell") {
+		t.Fatalf("unexpected academy shell hint when transcript is non-empty: %q", out.String())
 	}
 }
