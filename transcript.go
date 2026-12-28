@@ -14,8 +14,8 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
-	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -30,10 +30,7 @@ const (
 	maxPending = 16 << 10
 )
 
-var (
-	markerStart     = []byte("\x1b]6973;")
-	terminalEscapes = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\r`)
-)
+var markerStart = []byte("\x1b]6973;")
 
 // Command is one command line the learner ran and what it printed.
 type TranscriptCommand struct {
@@ -199,8 +196,123 @@ func (r *transcriptRecorder) finish(code *int) {
 // Close records a command still running when the terminal closed.
 func (r *transcriptRecorder) Close() { r.finish(nil) }
 
-// Clean removes terminal escape sequences and carriage returns.
-func cleanTerminal(s string) string { return terminalEscapes.ReplaceAllString(s, "") }
+// cleanTerminal removes terminal escape sequences and carriage returns in a
+// single pass, matching the grammar:
+//
+//	\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\r
+func cleanTerminal(s string) string {
+	esc := strings.IndexByte(s, '\x1b')
+	cr := strings.IndexByte(s, '\r')
+	if esc < 0 {
+		if cr < 0 {
+			return s
+		}
+		return strings.ReplaceAll(s, "\r", "")
+	}
+
+	var b strings.Builder
+	start := 0
+	if cr < 0 {
+		for i := esc; ; {
+			if skip := escapeLen(s, i); skip > 0 {
+				if start == 0 {
+					b.Grow(len(s) - skip)
+				}
+				b.WriteString(s[start:i])
+				i += skip
+				start = i
+			} else {
+				i++
+			}
+			next := strings.IndexByte(s[i:], '\x1b')
+			if next < 0 {
+				break
+			}
+			i += next
+		}
+	} else {
+		for i := min(esc, cr); i < len(s); {
+			for i < len(s) && s[i] != '\x1b' && s[i] != '\r' {
+				i++
+			}
+			if i >= len(s) {
+				break
+			}
+			if s[i] == '\r' {
+				if start == 0 {
+					b.Grow(len(s) - 1)
+				}
+				b.WriteString(s[start:i])
+				i++
+				start = i
+			} else if skip := escapeLen(s, i); skip > 0 {
+				if start == 0 {
+					b.Grow(len(s) - skip)
+				}
+				b.WriteString(s[start:i])
+				i += skip
+				start = i
+			} else {
+				i++
+			}
+		}
+	}
+	if start == 0 {
+		return s
+	}
+	b.WriteString(s[start:])
+	return b.String()
+}
+
+// escapeLen reports the byte length of the terminal escape sequence at s[i]
+// (where s[i] == 0x1b), or 0 if no escape sequence starts there.
+func escapeLen(s string, i int) int {
+	if i+1 >= len(s) {
+		return 0
+	}
+	b := s[i+1]
+	switch b {
+	case '[':
+		// CSI: \x1b\[[0-?]*[ -/]*[@-~]
+		j := i + 2
+		for j < len(s) && s[j] >= '0' && s[j] <= '?' {
+			j++
+		}
+		for j < len(s) && s[j] >= ' ' && s[j] <= '/' {
+			j++
+		}
+		if j < len(s) && s[j] >= '@' && s[j] <= '~' {
+			return j + 1 - i
+		}
+		return 0
+	case ']':
+		// OSC: \x1b\][^\x07\x1b]*(?:\x07|\x1b\\)
+		// An unterminated OSC still matches the 2-byte ESC rule because ']'
+		// is in [\\-_].
+		j := i + 2
+		for j < len(s) && s[j] != '\x07' && s[j] != '\x1b' {
+			j++
+		}
+		if j < len(s) {
+			if s[j] == '\x07' {
+				return j + 1 - i
+			}
+			if j+1 < len(s) && s[j+1] == '\\' {
+				return j + 2 - i
+			}
+		}
+		return 2
+	default:
+		if isEsc2(b) {
+			return 2
+		}
+		return 0
+	}
+}
+
+func isEsc2(b byte) bool {
+	return (b >= '@' && b <= 'Z') || (b >= '\\' && b <= '_')
+}
 
 func cutString(s, sep string) (string, string, bool) {
 	if i := bytes.Index([]byte(s), []byte(sep)); i >= 0 {
