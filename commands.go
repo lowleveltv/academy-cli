@@ -559,9 +559,10 @@ func cmdRun(u *ui, cfg *Config, args []string, mode string) error {
 
 	var resp RunResponse
 	body := map[string]any{"mode": mode, "version": check.Version, "results": results, "client": clientInfo(), "run_id": runID}
+	var transcript []TranscriptCommand
 	if check.UsesShell {
 		// What `academy shell` recorded in this workspace; [] if never used.
-		transcript := transcriptForUpload(*dir)
+		transcript = transcriptForUpload(*dir)
 		if transcript == nil {
 			transcript = []TranscriptCommand{}
 		}
@@ -580,7 +581,7 @@ func cmdRun(u *ui, cfg *Config, args []string, mode string) error {
 
 	if !resp.Passed {
 		u.println(u.red("Not passing yet.") + " Fix the first failing step and run again.")
-		if check.UsesShell && len(transcriptForUpload(*dir)) == 0 {
+		if check.UsesShell && len(transcript) == 0 {
 			u.printf("This lab checks commands you run: do them inside %s in this folder.\n", u.cyan("academy shell"))
 		}
 		return checksFailedError{}

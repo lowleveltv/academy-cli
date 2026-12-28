@@ -77,26 +77,32 @@ func (l *transcriptLog) add(c TranscriptCommand) {
 type transcriptRecorder struct {
 	log     *transcriptLog
 	pending []byte // a marker split across reads
+	scratch []byte // reusable buffer for pending+p merges
 
 	open      bool
 	command   string
 	started   time.Time
 	head      bytes.Buffer
-	tail      []byte
+	tail      tailRing
 	truncated bool
 }
 
 // NewRecorder returns a recorder writing to log.
 func newTranscriptRecorder(log *transcriptLog) *transcriptRecorder {
-	return &transcriptRecorder{log: log}
+	return &transcriptRecorder{
+		log:  log,
+		tail: tailRing{limit: transcriptMaxOutput / 2},
+	}
 }
 
 // Write feeds terminal output. It never fails.
 func (r *transcriptRecorder) Write(p []byte) (int, error) {
 	data := p
 	if len(r.pending) > 0 {
-		data = append(r.pending, p...)
-		r.pending = nil
+		r.scratch = append(r.scratch[:0], r.pending...)
+		r.scratch = append(r.scratch, p...)
+		r.pending = r.pending[:0]
+		data = r.scratch
 	}
 	for len(data) > 0 {
 		i := bytes.Index(data, markerStart)
@@ -105,7 +111,7 @@ func (r *transcriptRecorder) Write(p []byte) (int, error) {
 			keep := partialPrefix(data)
 			r.output(data[:len(data)-keep])
 			if keep > 0 {
-				r.pending = append([]byte(nil), data[len(data)-keep:]...)
+				r.pending = append(r.pending[:0], data[len(data)-keep:]...)
 			}
 			break
 		}
@@ -114,12 +120,15 @@ func (r *transcriptRecorder) Write(p []byte) (int, error) {
 		end := bytes.IndexByte(rest, 0x07)
 		if end < 0 {
 			if len(data[i:]) <= maxPending {
-				r.pending = append([]byte(nil), data[i:]...)
+				r.pending = append(r.pending[:0], data[i:]...)
 			}
 			break
 		}
 		r.marker(string(rest[:end]))
 		data = rest[end+1:]
+	}
+	if cap(r.scratch) > maxPending*4 {
+		r.scratch = nil
 	}
 	return len(p), nil
 }
@@ -146,9 +155,7 @@ func (r *transcriptRecorder) output(b []byte) {
 	if len(b) == 0 {
 		return
 	}
-	r.tail = append(r.tail, b...)
-	if len(r.tail) > half {
-		r.tail = r.tail[len(r.tail)-half:]
+	if r.tail.write(b) {
 		r.truncated = true
 	}
 }
@@ -179,11 +186,23 @@ func (r *transcriptRecorder) finish(code *int) {
 	if !r.open {
 		return
 	}
-	out := r.head.String()
-	if r.truncated {
-		out += "\n[... output truncated ...]\n"
+	var out string
+	if !r.truncated && r.tail.len() == 0 {
+		out = r.head.String()
+	} else {
+		const truncMarker = "\n[... output truncated ...]\n"
+		n := r.head.Len() + r.tail.len()
+		if r.truncated {
+			n += len(truncMarker)
+		}
+		buf := make([]byte, 0, n)
+		buf = append(buf, r.head.Bytes()...)
+		if r.truncated {
+			buf = append(buf, truncMarker...)
+		}
+		buf = r.tail.appendTo(buf)
+		out = string(buf)
 	}
-	out += string(r.tail)
 	r.log.add(TranscriptCommand{
 		Command:    r.command,
 		Output:     cleanTerminal(out),
@@ -192,8 +211,9 @@ func (r *transcriptRecorder) finish(code *int) {
 		FinishedAt: r.log.now(),
 		Truncated:  r.truncated,
 	})
-	r.open, r.command, r.truncated, r.tail = false, "", false, nil
+	r.open, r.command, r.truncated = false, "", false
 	r.head.Reset()
+	r.tail.reset()
 }
 
 // Close records a command still running when the terminal closed.
